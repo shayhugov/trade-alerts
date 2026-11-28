@@ -9,5 +9,5 @@ Not investment advice. Rule-based signals lose often; paper-trade them first.
 
 - `signal_watch.py`: the watcher (rules documented at the top of the file)
 - `.github/workflows/watch.yml`: runs it on GitHub Actions, weekdays
-- Secrets: `NTFY_TOPIC` (required), `NTFY_EMAIL` (optional: every alert is also emailed there)
+- Secrets: `NTFY_TOPIC` (required); `GMAIL_USER` + `GMAIL_APP_PASSWORD` (optional: email copy of every alert)
 - Manual test: Actions > breakout-alerts > Run workflow > tick "Send a test alert only"

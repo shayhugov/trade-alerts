@@ -26,7 +26,8 @@ jobs:
     timeout-minutes: 355
     env:
       NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
-      NTFY_EMAIL: ${{ secrets.NTFY_EMAIL }}   # every push is also emailed here
+      GMAIL_USER: ${{ secrets.GMAIL_USER }}                   # optional: email copy of every alert
+      GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}   # a Gmail App Password, not the login
       SIGNAL_STATE_DIR: state
     steps:
       - uses: actions/checkout@v4
