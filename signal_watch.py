@@ -222,9 +222,12 @@ def send_alert(title, body, urgent=True):
     if topic:
         try:
             import urllib.request
-            req = urllib.request.Request(f"https://ntfy.sh/{topic}", data=body.encode(),
-                                         headers={"Title": title, "Priority": "urgent" if urgent else "default",
-                                                  "Tags": "chart_with_upwards_trend"})
+            headers = {"Title": title, "Priority": "urgent" if urgent else "default",
+                       "Tags": "chart_with_upwards_trend"}
+            email_to = os.environ.get("NTFY_EMAIL", "").strip()
+            if email_to:              # ntfy forwards the same alert to this inbox
+                headers["Email"] = email_to
+            req = urllib.request.Request(f"https://ntfy.sh/{topic}", data=body.encode(), headers=headers)
             urllib.request.urlopen(req, timeout=10)
             sent.append("phone")
         except Exception as e:

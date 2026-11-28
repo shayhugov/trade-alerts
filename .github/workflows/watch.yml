@@ -26,6 +26,7 @@ jobs:
     timeout-minutes: 355
     env:
       NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+      NTFY_EMAIL: ${{ secrets.NTFY_EMAIL }}   # every push is also emailed here
       SIGNAL_STATE_DIR: state
     steps:
       - uses: actions/checkout@v4
