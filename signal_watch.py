@@ -3,6 +3,11 @@
 Every 2 minutes during market hours it reads 5-minute bars and tells Shay WHEN
 to act, using the opening-range-breakout rules he chose:
 
+  PRE-MARKET    (9:00 ET, once)  HOMEWORK ONLY, never a trade: gappers scan
+                (gap vs yesterday's close, pre-market volume), each gapper's
+                pre-market HIGH and LOW marked, latest news headline. The top
+                gappers join that day's watch list; trading starts after 9:30
+                when liquidity is real (entry alerts begin 9:45).
   ENTRY alerts  (9:45-11:30 ET)  BUY (long) or SHORT, only when EVERY filter passes
   EXIT alerts   (after an entry) SELL/COVER when the stop is hit, MOVE STOP to
                 breakeven at +1R, TAKE PROFIT at +2R, CLOSE at 3:50pm
@@ -46,6 +51,19 @@ EOD_EXIT = dtime(15, 50)
 MIN_RVOL, MIN_BAR_RVOL = 2.0, 1.5           # in play + breakout bar volume
 MAX_CHASE = 0.012                           # never more than 1.2% past the level
 STOP_MIN, STOP_MAX = 0.006, 0.025           # stop distance as % of price
+
+# Pre-market homework (no trades before 9:30)
+PM_START, PM_END = dtime(9, 0), dtime(9, 28)   # send the brief once in this window
+GAP_MIN = 0.03                              # |gap| >= 3% vs yesterday's close
+PM_MIN_VOL = 50_000                         # pre-market shares traded (yfinance PM volume is thin)
+PM_MIN_PRICE = 5.0
+PM_SHOW, PM_ADD = 8, 5                      # gappers listed in the brief / added to today's watch list
+GAPPER_SCAN = sorted(set(UNIVERSE[:-2] + [   # liquid names that gap often (SPY/QQQ excluded)
+    "PLTR", "MU", "MRVL", "TSM", "NFLX", "COIN", "SMCI", "MSTR", "ARM", "INTC", "BA", "UBER",
+    "SHOP", "CRM", "ORCL", "JPM", "XOM", "LLY", "UNH", "SOFI", "HOOD", "SNOW", "DIS", "PYPL",
+    "NKE", "BABA", "CVNA", "RBLX", "ROKU", "DELL", "MARA", "RIVN", "WMT", "COST", "ADBE", "QCOM",
+    "PDD", "SNAP", "DKNG", "ABNB", "PANW", "CRWD", "VRT", "ANET",
+]))
 
 
 # ─── Pure logic (gate-tested) ────────────────────────────────────────────────
@@ -154,10 +172,56 @@ def check_exit(sig, bars_after, now_t):
     return (None, None, sig, last)
 
 
+def premarket_levels(bars, today):
+    """bars: 5-min bars incl. extended hours. Returns gap/PM levels for `today` or None."""
+    prev = [b for b in bars if b["t"].date() < today and dtime(9, 30) <= b["t"].time() < dtime(16, 0)]
+    pm = [b for b in bars if b["t"].date() == today and dtime(4, 0) <= b["t"].time() < dtime(9, 30)]
+    if not prev or not pm:
+        return None
+    prev_close, last = prev[-1]["c"], pm[-1]["c"]
+    if prev_close <= 0:
+        return None
+    return {"prev_close": round(prev_close, 2), "last": round(last, 2),
+            "gap": (last - prev_close) / prev_close,
+            "pm_high": round(max(b["h"] for b in pm), 2), "pm_low": round(min(b["l"] for b in pm), 2),
+            "pm_vol": int(sum(b["v"] for b in pm))}
+
+
+def pick_gappers(levels: dict) -> list:
+    """levels: {sym: premarket_levels}. Gappers sorted by biggest |gap| first."""
+    ok = [(s, L) for s, L in levels.items() if L and abs(L["gap"]) >= GAP_MIN
+          and L["pm_vol"] >= PM_MIN_VOL and L["last"] >= PM_MIN_PRICE]
+    return sorted(ok, key=lambda x: abs(x[1]["gap"]), reverse=True)
+
+
+def format_homework(gappers, news, now):
+    title = f"PRE-MARKET HOMEWORK {now:%a %b %-d}: {len(gappers)} gapper{'s' if len(gappers) != 1 else ''}"
+    lines = ["Homework only. No trades before 9:30. Liquidity is real after the open; entry alerts start 9:45.", ""]
+    if not gappers:
+        lines.append(f"No stock in the scan list is gapping {GAP_MIN:.0%}+ on real pre-market volume. "
+                     "Quiet open likely: be pickier, smaller size.")
+    for s, L in gappers[:PM_SHOW]:
+        lines.append(f"{s} {L['gap']:+.1%} (${L['prev_close']} -> ${L['last']}) | PM high ${L['pm_high']} | "
+                     f"PM low ${L['pm_low']} | PM vol {L['pm_vol']:,}")
+        lines.append(f"  News: {news.get(s) or 'no headline found - a gap with no news is less reliable'}")
+    if gappers:
+        lines += ["", f"Added to today's watch list: {', '.join(s for s, _ in gappers[:PM_ADD])}.",
+                  "Plan: long ideas = holds above PM high after 9:30. Short/avoid = loses PM low. "
+                  "Between the two = chop, wait. Mark both levels on your Trader+ charts now."]
+    return title, "\n".join(lines)
+
+
 def format_entry(s):
     verb = "BUY" if s["side"] == "long" else "SHORT"
     cap = " (capped by $20K cash)" if s["capped"] else ""
     ira = "" if s["side"] == "long" else "\nNote: you can't short in your IRA. Paper-trade it."
+    pm = ""
+    if s.get("pm_high") is not None:
+        pm = f"\nPre-market: high ${s['pm_high']} / low ${s['pm_low']}."
+        if s["side"] == "long" and s["entry"] < s["pm_high"]:
+            pm += f" PM high ${s['pm_high']} is overhead: likely resistance, watch it."
+        elif s["side"] == "short" and s["entry"] > s["pm_low"]:
+            pm += f" PM low ${s['pm_low']} is below: likely support, watch it."
     title = f"{verb} {s['symbol']} ~${s['entry']}"
     body = (f"{verb} {s['symbol']} ~${s['entry']} | STOP ${s['stop']} | TARGET ${s['target']} (2R)\n"
             f"Size: {s['shares']} sh = ~${s['shares'] * s['risk']:.0f} risk on $20K{cap}\n"
@@ -165,7 +229,7 @@ def format_entry(s):
             f"(range ${s['or_low']}-${s['or_high']}) at {s['bar_time']} on {s['bar_rvol']}x bar volume, "
             f"RVOL {s['rvol']}x, SPY+QQQ {s['trend']}.\n"
             f"Confirm in Trader+ (candle closed past the level, tall volume, fast tape, no wall). "
-            f"A+ = all filters passed, not a guarantee. Paper first.{ira}")
+            f"A+ = all filters passed, not a guarantee. Paper first.{pm}{ira}")
     return title, body
 
 
@@ -192,6 +256,42 @@ def fetch(sym):
     bars = [{"t": ts.to_pydatetime(), "o": float(r.Open), "h": float(r.High), "l": float(r.Low),
              "c": float(r.Close), "v": float(r.Volume)} for ts, r in df.iterrows()]
     return bars
+
+
+def fetch_pm(sym):
+    """5-min bars including pre-market (4:00-9:30 ET)."""
+    import yfinance as yf
+    df = yf.Ticker(sym).history(period="5d", interval="5m", prepost=True)
+    if df is None or df.empty:
+        return None
+    df = df.tz_convert("America/New_York")
+    return [{"t": ts.to_pydatetime(), "o": float(r.Open), "h": float(r.High), "l": float(r.Low),
+             "c": float(r.Close), "v": float(r.Volume)} for ts, r in df.iterrows()]
+
+
+def fetch_news(sym, now):
+    """Latest headline from the last ~24h, or None. yfinance's news format varies by version."""
+    try:
+        import yfinance as yf
+        items = yf.Ticker(sym).news or []
+    except Exception:
+        return None
+    for it in items[:10]:
+        c = it.get("content") or it
+        title = c.get("title")
+        when = c.get("pubDate") or c.get("displayTime") or it.get("providerPublishTime")
+        try:
+            ts = (datetime.fromtimestamp(when, ET) if isinstance(when, (int, float))
+                  else datetime.fromisoformat(str(when).replace("Z", "+00:00")))
+            if now - ts > timedelta(hours=24):
+                continue
+        except Exception:
+            pass                           # unknown date: still show it
+        if title:
+            src = ((c.get("provider") or {}).get("displayName") if isinstance(c.get("provider"), dict)
+                   else it.get("publisher")) or ""
+            return f"{title}{' (' + src + ')' if src else ''}"[:160]
+    return None
 
 
 def split_days(bars, now):
@@ -274,6 +374,39 @@ def _load_state(today_str):
     return {"date": today_str, "signals": {}}
 
 
+# ─── Pre-market homework (once, ~9:00 ET; never a trade) ─────────────────────
+def premarket_once(now=None, fetcher=fetch_pm, news=fetch_news, alert=send_alert):
+    now = now or datetime.now(ET)
+    if now.weekday() >= 5 or not (PM_START <= now.time() <= PM_END):
+        return None
+    st = _load_state(now.date().isoformat())
+    if st.get("homework_sent"):
+        return None
+    levels = {}
+    for s in GAPPER_SCAN:
+        try:
+            bars = fetcher(s)
+        except Exception as e:
+            print(f"pm fetch failed: {type(e).__name__}")
+            bars = None
+        if bars:
+            levels[s] = premarket_levels(bars, now.date())
+    if sum(1 for v in levels.values() if v) < len(GAPPER_SCAN) // 3:
+        print(f"{now:%H:%M} pre-market data thin — retry next loop")
+        return None                        # holiday or outage; try again in 2 min
+    gappers = pick_gappers(levels)
+    heads = {s: news(s, now) for s, _ in gappers[:PM_SHOW]}
+    title, body = format_homework(gappers, heads, now)
+    sent = alert(title, body, urgent=False)
+    st["homework_sent"] = True
+    st["watch_extra"] = [s for s, _ in gappers[:PM_ADD] if s not in UNIVERSE]
+    st["premarket"] = {s: L for s, L in levels.items() if L}
+    STATE.write_text(json.dumps(st, default=str, indent=1))
+    _log([now.isoformat(timespec="minutes"), "HOMEWORK", "", "", "", "", "", "", body, "+".join(sent)])
+    print(f"{now:%H:%M} homework sent ({len(gappers)} gappers)")
+    return gappers
+
+
 # ─── One scan ────────────────────────────────────────────────────────────────
 def scan_once(now=None, fetcher=fetch, alert=send_alert):
     now = now or datetime.now(ET)
@@ -281,7 +414,7 @@ def scan_once(now=None, fetcher=fetch, alert=send_alert):
         return []
     st = _load_state(now.date().isoformat())
     data = {}
-    for s in UNIVERSE:
+    for s in UNIVERSE + st.get("watch_extra", []):
         try:
             bars = fetcher(s)
         except Exception as e:
@@ -318,6 +451,9 @@ def scan_once(now=None, fetcher=fetch, alert=send_alert):
             continue                      # one signal per symbol per day
         sig = check_entry(sym, d, trend, now.time())
         if sig:
+            pm = st.get("premarket", {}).get(sym)
+            if pm:
+                sig.update(pm_high=pm["pm_high"], pm_low=pm["pm_low"])
             st["signals"][sym] = sig
             title, body = format_entry(sig)
             sent = alert(title, body)
@@ -339,15 +475,24 @@ def main():
     ap.add_argument("--minutes", type=int, default=57)
     ap.add_argument("--every", type=int, default=120, help="seconds between scans")
     ap.add_argument("--test-alert", action="store_true")
+    ap.add_argument("--homework-now", action="store_true", help="send the pre-market brief now (manual test)")
     a = ap.parse_args()
     if a.test_alert:
         print("sent to:", send_alert("TEST: trading alerts work", "If you see this on your phone, breakout alerts will reach you."))
+        return
+    if a.homework_now:
+        n = datetime.now(ET)
+        premarket_once(now=n.replace(hour=9, minute=15) if not (PM_START <= n.time() <= PM_END) else n)
         return
     if a.loop:
         end = time.time() + a.minutes * 60
         close = datetime.now(ET).replace(hour=16, minute=5, second=0, microsecond=0)
         end = min(end, close.timestamp())
         while time.time() < end:
+            try:
+                premarket_once()
+            except Exception as e:
+                print(f"pre-market error: {type(e).__name__}")
             try:
                 scan_once()
             except Exception as e:
