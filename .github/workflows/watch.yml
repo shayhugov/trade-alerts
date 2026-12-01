@@ -1,15 +1,20 @@
 name: breakout-alerts
 
 # Runs the breakout watcher all trading day and pushes alerts to ntfy.
+# 9:00 ET: pre-market HOMEWORK brief (gappers, PM high/low, news). No trades before 9:30.
 # One job at a time (concurrency group). Each job loops every 2 minutes for up to
 # ~5h45m or until 4:05pm ET; the next queued hourly run takes over seamlessly.
 on:
   schedule:
-    - cron: "25 13-20 * * 1-5"     # hourly 13:25-20:25 UTC, weekdays (script handles ET + DST)
+    - cron: "5 12-20 * * 1-5"      # hourly 12:05-20:05 UTC (7:05am ET winter / 8:05am summer), weekdays; script handles ET + DST
   workflow_dispatch:
     inputs:
       test:
         description: "Send a test alert only"
+        type: boolean
+        default: false
+      homework:
+        description: "Send the pre-market homework brief now"
         type: boolean
         default: false
 
@@ -45,8 +50,11 @@ jobs:
       - name: Test alert
         if: ${{ inputs.test }}
         run: python signal_watch.py --test-alert
+      - name: Pre-market homework (manual)
+        if: ${{ inputs.homework }}
+        run: python signal_watch.py --homework-now
       - name: Watch (every 2 minutes)
-        if: ${{ !inputs.test }}
+        if: ${{ !inputs.test && !inputs.homework }}
         run: python signal_watch.py --loop --minutes 345 --every 120
       - name: Save state
         if: always()
