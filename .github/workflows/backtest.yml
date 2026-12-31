@@ -1,0 +1,21 @@
+name: backtest
+# Replays rules.json on the last ~40 trading days. Runs when the rules or engine change.
+on:
+  workflow_dispatch:
+  push:
+    paths: ["rules.json", "trend_join.py", "backtest.py", "longtest.py", "sp500.txt", ".github/workflows/backtest.yml"]
+permissions:
+  contents: read
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: python -u backtest.py
+      - run: python -u longtest.py

@@ -306,7 +306,7 @@ def split_days(bars, now):
 
 
 # ─── Alerts ──────────────────────────────────────────────────────────────────
-def send_alert(title, body, urgent=True):
+def send_alert(title, body, urgent=True, email=True):
     sent = []
     try:
         if os.uname().sysname != "Darwin":
@@ -339,7 +339,7 @@ def send_alert(title, body, urgent=True):
         except Exception:
             pass
     user, pw = os.environ.get("GMAIL_USER", ""), os.environ.get("GMAIL_APP_PASSWORD", "")
-    if user and pw:
+    if email and user and pw:
         try:
             import smtplib
             from email.message import EmailMessage
@@ -486,8 +486,10 @@ def main():
         return
     if a.loop:
         end = time.time() + a.minutes * 60
-        close = datetime.now(ET).replace(hour=16, minute=5, second=0, microsecond=0)
+        close = datetime.now(ET).replace(hour=16, minute=10, second=0, microsecond=0)
         end = min(end, close.timestamp())
+        import trend_join
+        paper = trend_join.Engine(STATE_DIR, send_alert)
         while time.time() < end:
             try:
                 premarket_once()
@@ -497,6 +499,10 @@ def main():
                 scan_once()
             except Exception as e:
                 print(f"scan error: {e}")
+            try:
+                paper.step(datetime.now(ET))
+            except Exception as e:         # public logs: error type only
+                print(f"paper bot error: {type(e).__name__}")
             time.sleep(max(30, min(a.every, end - time.time())))
         return
     scan_once()
