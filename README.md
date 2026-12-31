@@ -16,3 +16,12 @@ Not investment advice. Rule-based signals lose often; paper-trade them first.
 - Secrets: `NTFY_TOPIC` (required); `GMAIL_USER` + `GMAIL_APP_PASSWORD` (optional: email copy of every alert)
 - Manual test: Actions > breakout-alerts > Run workflow > tick "Send a test alert only"
   (or "Send the pre-market homework brief now")
+
+## Paper bot: Trend Join Long
+
+`trend_join.py` trades a pretend $20,000 with the rules in `rules.json`: S&P 500 gaps of 3%+,
+new high of day on 2x volume, stop under the day's low, a third off at +0.75R, breakeven at +1R,
+trail, flat by 3:51pm ET. Every buy, partial, stop move and sell goes to the phone. No broker.
+
+- Change the strategy: edit `rules.json` only. Every change re-runs the backtest (Actions > backtest).
+- `backtest.py`: replays the last ~40 trading days with the same code the live bot runs.

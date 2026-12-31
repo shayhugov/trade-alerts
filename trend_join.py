@@ -1,0 +1,341 @@
+"""trend_join.py - "Trend Join Long" PAPER trading engine (no broker, no orders).
+
+All strategy numbers live in rules.json. Change that file and you have a
+different bot. Called by signal_watch.py's 2-minute loop; decisions are made on
+completed 5-minute bars only.
+
+  ~9:36 ET  scan the S&P 500: gap >= 3%, prior close above its 200-day average
+  10:05-15:30  buy a new high of day that is also above the pre-market high and
+               yesterday's high, on >= 2x normal volume
+  exits     stop 1% under the day's low, sell 1/3 at +0.75R, stop to breakeven
+            at +1R, then trail under 5-minute swing lows, flat by 15:51
+
+Fills are pessimistic: 0.05% slippage each way, a stop gapped through fills at
+the bar's open, and if one bar touches both the stop and a profit level the stop
+wins.
+"""
+import csv
+import json
+import math
+from datetime import datetime, timedelta, time as dtime
+from pathlib import Path
+
+ROOT = Path(__file__).parent
+RULES = json.loads((ROOT / "rules.json").read_text())
+SP500 = [t.strip().replace(".", "-") for t in (ROOT / "sp500.txt").read_text().split() if t.strip()]
+RTH_OPEN, RTH_CLOSE = dtime(9, 30), dtime(16, 0)
+SCAN_FROM, SUMMARY_FROM = dtime(9, 36), dtime(16, 1)
+BAR = timedelta(minutes=5)
+MAX_BAR_AGE = timedelta(minutes=12)     # never enter on a stale bar
+
+
+def hm(s):
+    h, m = s.split(":")
+    return dtime(int(h), int(m))
+
+
+# --- Pure logic (tested offline, shared by live and backtest) ----------------
+def daily_context(daily, today):
+    """daily: [{d,o,h,l,c}] sorted, may include today. None if it can't be judged."""
+    past = [b for b in daily if b["d"] < today]
+    now = [b for b in daily if b["d"] == today]
+    if len(past) < 200 or not now:
+        return None
+    prev = past[-1]
+    return {"prior_high": prev["h"], "prior_close": prev["c"], "open": now[0]["o"],
+            "sma200": sum(b["c"] for b in past[-200:]) / 200,
+            "gap_pct": (now[0]["o"] / prev["c"] - 1) * 100}
+
+
+def passes_scan(ctx, rules=RULES):
+    d = rules["daily_filters"]
+    return bool(ctx and ctx["open"] >= rules["universe_filters"]["min_price_usd"]
+                and (not d["D2_prior_close_above_sma200"] or ctx["prior_close"] > ctx["sma200"])
+                and ctx["gap_pct"] >= d["D3_min_gap_pct_from_prior_close"])
+
+
+def split_session(bars, day, lookback):
+    """Return (today RTH bars, today pre-market bars, last `lookback` RTH days)."""
+    today, pm, by_day = [], [], {}
+    for b in bars:
+        t, d = b["t"].time(), b["t"].date()
+        if d == day and t < RTH_OPEN:
+            pm.append(b)
+        elif RTH_OPEN <= t < RTH_CLOSE:
+            (today if d == day else by_day.setdefault(d, [])).append(b)
+    hist = [by_day[d] for d in sorted(by_day) if d < day][-lookback:]
+    return today, pm, hist
+
+
+def rvol(today, hist):
+    cut = today[-1]["t"].time()
+    past = [sum(b["v"] for b in day if b["t"].time() <= cut) for day in hist]
+    past = [p for p in past if p > 0]
+    if len(past) < 5:
+        return None
+    return sum(b["v"] for b in today) / (sum(past) / len(past))
+
+
+def entry_checks(ctx, today, pm, hist, rules=RULES):
+    """Every filter with True/False for the latest completed bar."""
+    px, f = today[-1]["c"], rules["intraday_filters"]
+    hod = max((b["h"] for b in today[:-1]), default=float("inf"))
+    rv = rvol(today, hist)
+    end = (today[-1]["t"] + BAR).time()
+    tf = rules["time_filter"]
+    return {
+        "time window": hm(tf["earliest_entry_et"]) <= end <= hm(tf["latest_entry_et"]),
+        "gap + 200-day": passes_scan(ctx, rules),
+        "above prior day high": not rules["daily_filters"]["D1_above_prior_day_high"] or px > ctx["prior_high"],
+        # no pre-market data = unknown = fail, never assume
+        "above pre-market high": not f["I1_above_premarket_high"] or (bool(pm) and px > max(b["h"] for b in pm)),
+        "above high of day": not f["I2_above_today_hod"] or px > hod,
+        "relative volume": rv is not None and rv >= f["I3_rvol_min"],
+    }, rv
+
+
+def open_position(sym, today, rv, equity, rules=RULES):
+    slip = rules["paper"]["slippage_pct_per_fill"] / 100
+    entry = today[-1]["c"] * (1 + slip)
+    stop = min(b["l"] for b in today) * 0.99            # lod_minus_1pct
+    r = entry - stop
+    k = rules["risk"]
+    shares = math.floor(min(equity * k["max_risk_per_trade_pct"] / 100 / r,
+                            equity * k["max_position_size_pct_of_portfolio"] / 100 / entry))
+    if shares < 1:
+        return None
+    return {"symbol": sym, "entry": round(entry, 4), "stop0": round(stop, 4), "stop": round(stop, 4),
+            "r": round(r, 4), "shares": shares, "left": shares, "pnl": 0.0, "partial": False, "be": False,
+            "rvol": round(rv, 1), "time": (today[-1]["t"] + BAR).isoformat(), "seen": today[-1]["t"].isoformat()}
+
+
+def _sell(pos, qty, price, slip):
+    fill = price * (1 - slip)
+    pos["pnl"] += (fill - pos["entry"]) * qty
+    pos["left"] -= qty
+    return round(fill, 2)
+
+
+def swing_low(today, i):
+    """Newest confirmed 5-min swing low (2 bars each side) using bars up to index i."""
+    for j in range(i - 2, 1, -1):
+        lo = today[j]["l"]
+        if all(lo < today[k]["l"] for k in (j - 2, j - 1, j + 1, j + 2)):
+            return lo
+    return None
+
+
+def manage(pos, today, rules=RULES):
+    """Walk bars not seen yet. Mutates pos; returns [(event, price)]."""
+    x, slip, out = rules["exit"], rules["paper"]["slippage_pct_per_fill"] / 100, []
+    force = hm(rules["time_filter"]["force_close_et"])
+    seen = datetime.fromisoformat(pos["seen"])
+    for i, b in enumerate(today):
+        if b["t"] <= seen or pos["left"] <= 0:
+            continue
+        pos["seen"] = b["t"].isoformat()
+        if b["l"] <= pos["stop"]:                        # stop first: pessimistic
+            out.append(("STOP", _sell(pos, pos["left"], min(pos["stop"], b["o"]), slip)))
+            break
+        if not pos["partial"] and b["h"] >= pos["entry"] + x["partial_profit_trigger_R"] * pos["r"]:
+            pos["partial"] = True
+            qty = round(pos["shares"] * x["partial_profit_fraction"])
+            if 0 < qty < pos["left"]:
+                out.append(("PARTIAL", _sell(pos, qty, pos["entry"] + x["partial_profit_trigger_R"] * pos["r"], slip)))
+        if not pos["be"] and b["h"] >= pos["entry"] + x["breakeven_trigger_R"] * pos["r"]:
+            pos["be"], pos["stop"] = True, max(pos["stop"], pos["entry"])
+            out.append(("BREAKEVEN", round(pos["stop"], 2)))
+        if pos["be"]:
+            lo = swing_low(today, i)
+            if lo and lo > pos["stop"]:
+                pos["stop"] = lo
+                out.append(("TRAIL", round(lo, 2)))
+        # last bar that can finish before the forced close
+        if (b["t"] + 2 * BAR).time() > force:
+            out.append(("EOD", _sell(pos, pos["left"], b["c"], slip)))
+            break
+    return out
+
+
+def r_multiple(pos):
+    return pos["pnl"] / (pos["r"] * pos["shares"])
+
+
+def stats(trades):
+    """trades: [{r, pnl}] -> summary dict."""
+    n = len(trades)
+    if not n:
+        return {"n": 0, "win": 0, "avg_r": 0, "total_r": 0, "pnl": 0, "pf": 0, "dd": 0}
+    up = sum(t["r"] for t in trades if t["r"] > 0)
+    dn = -sum(t["r"] for t in trades if t["r"] < 0)
+    peak = cum = dd = 0.0
+    for t in trades:
+        cum += t["r"]
+        peak = max(peak, cum)
+        dd = max(dd, peak - cum)
+    return {"n": n, "win": sum(t["r"] > 0 for t in trades) / n, "avg_r": cum / n, "total_r": cum,
+            "pnl": sum(t["pnl"] for t in trades), "pf": up / dn if dn else float("inf"), "dd": dd}
+
+
+# --- Data (Yahoo) ------------------------------------------------------------
+def _rows(df):
+    df = df.dropna(subset=["Open", "High", "Low", "Close"])
+    return [(ts, float(r.Open), float(r.High), float(r.Low), float(r.Close), float(r.Volume or 0))
+            for ts, r in df.iterrows()]
+
+
+def fetch_daily(symbols, period="15mo"):
+    import yfinance as yf
+    out = {}
+    for i in range(0, len(symbols), 100):
+        part = symbols[i:i + 100]
+        df = yf.download(part, period=period, interval="1d", group_by="ticker", auto_adjust=False,
+                         progress=False, threads=True)
+        for s in part:
+            try:
+                out[s] = [{"d": t.date(), "o": o, "h": h, "l": l, "c": c} for t, o, h, l, c, _ in _rows(df[s])]
+            except KeyError:
+                continue
+    return out
+
+
+def fetch_5m(sym, period="1mo"):
+    import yfinance as yf
+    df = yf.Ticker(sym).history(period=period, interval="5m", prepost=True, auto_adjust=False)
+    if df is None or df.empty:
+        return []
+    return [{"t": t.to_pydatetime(), "o": o, "h": h, "l": l, "c": c, "v": v}
+            for t, o, h, l, c, v in _rows(df.tz_convert("America/New_York"))]
+
+
+# --- Live paper loop ---------------------------------------------------------
+class Engine:
+    def __init__(self, state_dir, alert, daily=fetch_daily, intraday=fetch_5m, rules=RULES):
+        self.dir, self.alert, self.daily, self.intraday, self.rules = Path(state_dir), alert, daily, intraday, rules
+        self.path, self.log = self.dir / "tj_state.json", self.dir / "tj_trades.csv"
+        try:
+            self.st = json.loads(self.path.read_text())
+        except Exception:
+            self.st = {}
+        self.st.setdefault("equity", rules["paper"]["starting_equity_usd"])
+        self.st.setdefault("trades", [])
+        self.st.setdefault("open", {})
+
+    def save(self):
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.st, indent=1))
+        tmp.replace(self.path)
+
+    def _new_day(self, today):
+        if self.st.get("date") != today.isoformat():
+            self.st.update(date=today.isoformat(), watch=None, used=[], summary=False, scan_tries=0)
+
+    def _record(self, pos, why):
+        r = r_multiple(pos)
+        self.st["equity"] += pos["pnl"]
+        self.st["trades"].append({"date": pos["time"][:10], "symbol": pos["symbol"], "r": round(r, 3),
+                                  "pnl": round(pos["pnl"], 2), "exit": why})
+        new = not self.log.exists()
+        with self.log.open("a", newline="") as f:
+            w = csv.writer(f)
+            if new:
+                w.writerow(["entry_time", "symbol", "shares", "entry", "initial_stop", "rvol", "exit", "R", "pnl"])
+            w.writerow([pos["time"], pos["symbol"], pos["shares"], pos["entry"], pos["stop0"], pos["rvol"], why,
+                        round(r, 3), round(pos["pnl"], 2)])
+        return r
+
+    def scan(self, today):
+        self.st["scan_tries"] += 1
+        data = self.daily(SP500)
+        ctxs = {s: daily_context(b, today) for s, b in data.items()}
+        if sum(c is not None for c in ctxs.values()) < len(SP500) // 2:
+            return                                      # holiday or outage: retry, never guess
+        hits = {s: c for s, c in ctxs.items() if passes_scan(c, self.rules)}
+        self.st["watch"] = dict(sorted(hits.items(), key=lambda kv: -kv[1]["gap_pct"]))
+        names = ", ".join(f"{s} +{c['gap_pct']:.1f}%" for s, c in list(self.st["watch"].items())[:12])
+        self.alert(f"PAPER BOT scan: {len(hits)} gappers",
+                   (names or "No S&P 500 stock passed today. No trades is the right answer.")
+                   + f"\nWatching for new highs of day from {self.rules['time_filter']['earliest_entry_et']} ET.",
+                   urgent=False, email=False)
+
+    def _exit_alerts(self, pos, events):
+        s = pos["symbol"]
+        for ev, px in events:
+            if ev in ("STOP", "EOD"):
+                why = "stop" if ev == "STOP" else "close"
+                r = self._record(pos, why)
+                self.st["open"].pop(s, None)
+                self.alert(f"PAPER SOLD {s} {r:+.2f}R",
+                           f"Out at ${px} ({'stop hit' if ev == 'STOP' else 'flat before the bell'}). "
+                           f"P&L ${pos['pnl']:+.2f}. Paper equity ${self.st['equity']:,.0f}.")
+            elif ev == "PARTIAL":
+                self.alert(f"PAPER {s}: sold a third", f"Took partial profit at ${px} (+0.75R). {pos['left']} shares left.",
+                           urgent=False, email=False)
+            else:
+                self.alert(f"PAPER {s}: stop now ${px}", "Up 1R, risk removed." if ev == "BREAKEVEN" else "Trailing the last 5-minute swing low.",
+                           urgent=False, email=False)
+
+    def step(self, now):
+        """One pass. Safe to call every 2 minutes. Returns a count of events."""
+        if now.weekday() >= 5 or now.time() < SCAN_FROM or now.time() > dtime(16, 15):
+            return 0
+        today, n = now.date(), 0
+        self._new_day(today)
+        lookback = self.rules["intraday_filters"]["I3_rvol_lookback_days"]
+        try:
+            if self.st["watch"] is None and now.time() < hm(self.rules["time_filter"]["latest_entry_et"]) and self.st["scan_tries"] < 20:
+                self.scan(today)
+            cache = {}
+
+            def bars(sym):
+                if sym not in cache:
+                    cache[sym] = [b for b in self.intraday(sym) if b["t"] + BAR <= now]
+                return cache[sym]
+
+            for sym, pos in list(self.st["open"].items()):
+                day = datetime.fromisoformat(pos["time"]).date()
+                ev = manage(pos, split_session(bars(sym), day, 0)[0], self.rules)
+                if not ev and day < today:               # runner died before the close
+                    last = split_session(bars(sym), day, 0)[0]
+                    if not last:
+                        continue
+                    ev = [("EOD", _sell(pos, pos["left"], last[-1]["c"], self.rules["paper"]["slippage_pct_per_fill"] / 100))]
+                self._exit_alerts(pos, ev)
+                n += len(ev)
+            tf = self.rules["time_filter"]
+            if hm(tf["earliest_entry_et"]) <= now.time() <= (datetime.combine(today, hm(tf["latest_entry_et"])) + MAX_BAR_AGE).time():
+                found = []
+                for sym, ctx in (self.st["watch"] or {}).items():
+                    if sym in self.st["used"] or sym in self.st["open"]:
+                        continue
+                    t, pm, hist = split_session(bars(sym), today, lookback)
+                    if len(t) < 2 or now - (t[-1]["t"] + BAR) > MAX_BAR_AGE:
+                        continue
+                    checks, rv = entry_checks(ctx, t, pm, hist, self.rules)
+                    if all(checks.values()):
+                        found.append((rv, sym, t))
+                for rv, sym, t in sorted(found, key=lambda x: -x[0]):
+                    if len(self.st["open"]) >= self.rules["risk"]["max_concurrent_positions"]:
+                        break
+                    pos = open_position(sym, t, rv, self.st["equity"], self.rules)
+                    self.st["used"].append(sym)
+                    if not pos:
+                        continue
+                    self.st["open"][sym] = pos
+                    n += 1
+                    self.alert(f"PAPER BUY {sym} ~${pos['entry']:.2f}",
+                               f"{pos['shares']} shares | stop ${pos['stop']:.2f} ({pos['r'] / pos['entry']:.1%} away) | "
+                               f"sell 1/3 at ${pos['entry'] + .75 * pos['r']:.2f}, breakeven at ${pos['entry'] + pos['r']:.2f}\n"
+                               f"Risk ${pos['r'] * pos['shares']:.0f}. Gap +{self.st['watch'][sym]['gap_pct']:.1f}%, {rv:.1f}x volume, new high of day.\n"
+                               "Paper trade by the bot. Not advice.")
+            if now.time() >= SUMMARY_FROM and self.st["watch"] is not None and not self.st["summary"]:
+                day = [t for t in self.st["trades"] if t["date"] == today.isoformat()]
+                a = stats(self.st["trades"])
+                self.st["summary"] = True
+                self.alert(f"PAPER BOT day: {len(day)} trades, {sum(t['r'] for t in day):+.2f}R",
+                           "\n".join(f"{t['symbol']} {t['r']:+.2f}R (${t['pnl']:+.2f}, {t['exit']})" for t in day) +
+                           f"\nAll time: {a['n']} trades, {a['win']:.0%} wins, {a['avg_r']:+.2f}R average. "
+                           f"Paper equity ${self.st['equity']:,.0f}.", urgent=False, email=bool(day))
+        finally:
+            self.save()
+        return n

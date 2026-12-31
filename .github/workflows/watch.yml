@@ -6,7 +6,9 @@ name: breakout-alerts
 # ~5h45m or until 4:05pm ET; the next queued hourly run takes over seamlessly.
 on:
   schedule:
-    - cron: "5 12-20 * * 1-5"      # hourly 12:05-20:05 UTC (7:05am ET winter / 8:05am summer), weekdays; script handles ET + DST
+    # GitHub starts scheduled jobs HOURS late (Dec 2026: first start 12:38-4:00pm ET, after the
+    # entry window). So start asking just after midnight ET; an early job idles until 9:00.
+    - cron: "7,37 5-20 * * 1-5"
   workflow_dispatch:
     inputs:
       test:
@@ -24,6 +26,7 @@ concurrency:
 
 permissions:
   contents: read
+  actions: write        # lets a finishing job start its successor
 
 jobs:
   watch:
@@ -62,3 +65,10 @@ jobs:
         with:
           path: state
           key: state-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Hand over to the next job (weekdays, before the close)
+        if: ${{ always() && !inputs.test && !inputs.homework }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          day=$(TZ=America/New_York date +%u); now=$(TZ=America/New_York date +%H%M)
+          if [ "$day" -le 5 ] && [ "$now" -lt 1600 ]; then gh workflow run watch.yml --ref main -R "$GITHUB_REPOSITORY"; fi
