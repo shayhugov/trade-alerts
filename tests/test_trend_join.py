@@ -124,7 +124,7 @@ def test_engine_full_day_and_restart(tmp_path):
 def test_engine_no_scan_on_outage_or_weekend(tmp_path):
     sent = []
     e = tj.Engine(tmp_path, lambda *a, **k: sent.append(a), daily=lambda s: {}, intraday=lambda s: [])
-    e.step(datetime(2027, 1, 5, 10, 10, tzinfo=ET))
+    e.step(datetime(2027, 1, 5, 10, 0, tzinfo=ET))
     e.step(datetime(2027, 1, 9, 10, 10, tzinfo=ET))
     assert e.st["watch"] is None and not sent
 

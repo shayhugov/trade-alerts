@@ -324,6 +324,11 @@ def send_alert(title, body, urgent=True, email=True):
             import urllib.request
             headers = {"Title": title, "Priority": "urgent" if urgent else "default",
                        "Tags": "chart_with_upwards_trend"}
+            # one-tap kill switch; the paper bot reads the word back from the topic
+            word = ("STOP" if title.startswith("PAPER BUY") else
+                    "RESUME" if title in ("PAPER BOT stopped", "PAPER BOT paused itself") else None)
+            if word:
+                headers["Actions"] = f"http, {word.title()} paper bot, https://ntfy.sh/{topic}, method=POST, body={word}"
             req = urllib.request.Request(f"https://ntfy.sh/{topic}", data=body.encode(), headers=headers)
             urllib.request.urlopen(req, timeout=10)
             sent.append("phone")

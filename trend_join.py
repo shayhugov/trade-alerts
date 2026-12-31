@@ -18,9 +18,12 @@ wins.
 import csv
 import json
 import math
+import os
 import random
 from datetime import datetime, timedelta, time as dtime
 from pathlib import Path
+
+import guards
 
 ROOT = Path(__file__).parent
 RULES = json.loads((ROOT / "rules.json").read_text())
@@ -47,6 +50,7 @@ def daily_context(daily, today):
     tr = [max(b["h"], a["c"]) - min(b["l"], a["c"]) for a, b in zip(past[-15:-1], past[-14:])]
     return {"atr14": sum(tr) / 14, "prior_high": prev["h"], "prior_close": prev["c"], "open": now[0]["o"],
             "sma200": sum(b["c"] for b in past[-200:]) / 200,
+            "rets": [round(b["c"] / a["c"] - 1, 5) for a, b in zip(past[-61:-1], past[-60:])],
             "gap_pct": (now[0]["o"] / prev["c"] - 1) * 100}
 
 
@@ -60,7 +64,7 @@ def passes_scan(ctx, rules=RULES):
 def split_session(bars, day, lookback):
     """Return (today RTH bars, today pre-market bars, last `lookback` RTH days)."""
     today, pm, by_day = [], [], {}
-    for b in bars:
+    for b in filter(guards.good_bar, bars):
         t, d = b["t"].time(), b["t"].date()
         if d == day and t < RTH_OPEN:
             pm.append(b)
@@ -272,8 +276,9 @@ def fetch_5m(sym, period="1mo"):
 
 # --- Live paper loop ---------------------------------------------------------
 class Engine:
-    def __init__(self, state_dir, alert, daily=fetch_daily, intraday=fetch_5m, rules=RULES):
+    def __init__(self, state_dir, alert, daily=fetch_daily, intraday=fetch_5m, rules=RULES, commands=None):
         self.dir, self.alert, self.daily, self.intraday, self.rules = Path(state_dir), alert, daily, intraday, rules
+        self.commands = commands or (lambda since: guards.read_commands(os.environ.get("NTFY_TOPIC", "").strip(), since))
         self.path, self.log = self.dir / "tj_state.json", self.dir / "tj_trades.csv"
         try:
             self.st = json.loads(self.path.read_text())
@@ -282,15 +287,47 @@ class Engine:
         self.st.setdefault("equity", rules["paper"]["starting_equity_usd"])
         self.st.setdefault("trades", [])
         self.st.setdefault("open", {})
+        self.st.setdefault("stopped", False)            # phone kill switch
+        self.st.setdefault("dd_from", 0)                # drawdown is counted from this trade on
 
     def save(self):
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(self.st, indent=1))
         tmp.replace(self.path)
 
-    def _new_day(self, today):
+    def _new_day(self, now):
+        today = now.date()
         if self.st.get("date") != today.isoformat():
-            self.st.update(date=today.isoformat(), watch=None, used=[], summary=False, scan_tries=0)
+            self.st.update(date=today.isoformat(), watch=None, used=[], summary=False, scan_tries=0, why={}, blind={})
+            if hm(self.rules["time_filter"]["earliest_entry_et"]) < now.time() < RTH_CLOSE:
+                self.alert(f"PAPER BOT started late: {now:%-I:%M%p}",
+                           "GitHub launched it after the entry window opened, so earlier setups were missed.", urgent=False, email=False)
+
+    def _phone_commands(self, now):
+        """STOP closes every paper trade and blocks new ones until RESUME."""
+        since = self.st.setdefault("cmd_since", int(now.timestamp()))
+        try:
+            got = self.commands(since)
+        except Exception as e:
+            print(f"command check failed: {type(e).__name__}")
+            return False
+        for t, word in got:
+            self.st["cmd_since"] = t
+            was = self.st["stopped"]
+            self.st["stopped"] = word == "STOP"
+            if word == "RESUME":
+                self.st["dd_from"] = len(self.st["trades"])
+                self.alert("PAPER BOT resumed", "New paper trades are allowed again. Drawdown count restarted.", urgent=False, email=False)
+            elif not was:
+                self.alert("PAPER BOT stopped", "Closing open paper trades. No new ones until you resume.", email=False)
+        return self.st["stopped"]
+
+    def _paused(self):
+        """Reason the whole bot is paused, or None."""
+        if self.st["stopped"]:
+            return "stopped from your phone"
+        dd, lim = stats(self.st["trades"][self.st["dd_from"]:])["dd"], self.rules["guards"]["pause_drawdown_R"]
+        return f"down {dd:.1f}R from its peak (limit {lim:g}R)" if dd >= lim else None
 
     def _record(self, pos, why):
         r = r_multiple(pos)
@@ -311,24 +348,31 @@ class Engine:
         data = self.daily(SP500)
         ctxs = {s: daily_context(b, today) for s, b in data.items()}
         if sum(c is not None for c in ctxs.values()) < len(SP500) // 2:
+            if self.st["scan_tries"] == 5:
+                self.alert("PAPER BOT: no market data", "Market holiday, or the price feed is down. It keeps trying and won't trade blind.",
+                           urgent=False, email=False)
             return                                      # holiday or outage: retry, never guess
         hits = {s: c for s, c in ctxs.items() if passes_scan(c, self.rules)}
         self.st["watch"] = dict(sorted(hits.items(), key=lambda kv: -kv[1]["gap_pct"]))
+        paused = self._paused()
+        fed = today.isoformat() in self.rules["guards"]["fed_decision_days"]
         names = ", ".join(f"{s} +{c['gap_pct']:.1f}%" for s, c in list(self.st["watch"].items())[:12])
         self.alert(f"PAPER BOT scan: {len(hits)} gappers",
                    (names or "No S&P 500 stock passed today. No trades is the right answer.")
-                   + f"\nWatching for new highs of day from {self.rules['time_filter']['earliest_entry_et']} ET.",
+                   + f"\nWatching for new highs of day from {self.rules['time_filter']['earliest_entry_et']} ET."
+                   + ("\nFed decision today: no new trades {} to {} ET.".format(*self.rules["guards"]["fed_block_et"]) if fed else "")
+                   + (f"\nPAUSED: {paused}. No new trades until you send RESUME." if paused else ""),
                    urgent=False, email=False)
 
     def _exit_alerts(self, pos, events):
         s = pos["symbol"]
         for ev, px in events:
-            if ev in ("STOP", "EOD"):
-                why = "stop" if ev == "STOP" else "close"
+            if ev in ("STOP", "EOD", "KILL"):
+                why = {"STOP": "stop", "EOD": "close", "KILL": "you stopped the bot"}[ev]
                 r = self._record(pos, why)
                 self.st["open"].pop(s, None)
                 self.alert(f"PAPER SOLD {s} {r:+.2f}R",
-                           f"Out at ${px} ({'stop hit' if ev == 'STOP' else 'flat before the bell'}). "
+                           f"Out at ${px} ({ {'STOP': 'stop hit', 'EOD': 'flat before the bell', 'KILL': 'you stopped the bot'}[ev] }). "
                            f"P&L ${pos['pnl']:+.2f}. Paper equity ${self.st['equity']:,.0f}.")
             elif ev == "PARTIAL":
                 self.alert(f"PAPER {s}: sold a third", f"Took partial profit at ${px} (+0.75R). {pos['left']} shares left.",
@@ -342,7 +386,8 @@ class Engine:
         if now.weekday() >= 5 or now.time() < SCAN_FROM or now.time() > dtime(16, 15):
             return 0
         today, n = now.date(), 0
-        self._new_day(today)
+        self._new_day(now)
+        killed = self._phone_commands(now)
         lookback = self.rules["intraday_filters"]["I3_rvol_lookback_days"]
         try:
             if self.st["watch"] is None and now.time() < hm(self.rules["time_filter"]["latest_entry_et"]) and self.st["scan_tries"] < 20:
@@ -351,10 +396,18 @@ class Engine:
 
             def bars(sym):
                 if sym not in cache:
-                    cache[sym] = [b for b in self.intraday(sym) if b["t"] + BAR <= now]
+                    try:                                 # one bad ticker must not freeze the others
+                        cache[sym] = [b for b in self.intraday(sym) if b["t"] + BAR <= now]
+                    except Exception as e:
+                        print(f"bar fetch failed: {type(e).__name__}")
+                        cache[sym] = []
                 return cache[sym]
 
+            blind = self.st.setdefault("blind", {})
             for sym, pos in list(self.st["open"].items()):
+                blind[sym] = 0 if bars(sym) else blind.get(sym, 0) + 1
+                if blind[sym] == 5:
+                    self.alert(f"PAPER {sym}: no prices for 10 minutes", "The bot can't see this trade, so its stop isn't being checked.", email=False)
                 day = datetime.fromisoformat(pos["time"]).date()
                 ev = manage(pos, split_session(bars(sym), day, 0)[0], self.rules)
                 if not ev and day < today:               # runner died before the close
@@ -362,8 +415,16 @@ class Engine:
                     if not last:
                         continue
                     ev = [("EOD", _sell(pos, pos["left"], last[-1]["c"], self.rules["paper"]["slippage_pct_per_fill"] / 100))]
+                if killed and pos["left"] > 0:
+                    last = split_session(bars(sym), day, 0)[0]
+                    if last:
+                        ev.append(("KILL", _sell(pos, pos["left"], last[-1]["c"], self.rules["paper"]["slippage_pct_per_fill"] / 100)))
                 self._exit_alerts(pos, ev)
                 n += len(ev)
+            paused, why = self._paused(), self.st.setdefault("why", {})
+            if paused and not killed and not self.st.get("pause_told"):
+                self.alert("PAPER BOT paused itself", f"It is {paused}. No new trades until you send RESUME.")
+            self.st["pause_told"] = bool(paused)
             tf = self.rules["time_filter"]
             if hm(tf["earliest_entry_et"]) <= now.time() <= (datetime.combine(today, hm(tf["latest_entry_et"])) + MAX_BAR_AGE).time():
                 found = []
@@ -376,10 +437,17 @@ class Engine:
                     checks, rv = entry_checks(ctx, t, pm, hist, self.rules)
                     if all(checks.values()):
                         found.append((rv, sym, t))
+                    else:                               # remember the closest it came, for the day report
+                        miss = [k for k, ok in checks.items() if not ok]
+                        if sym not in why or len(miss) <= len(why[sym]):
+                            why[sym] = miss
                 for rv, sym, t in sorted(found, key=lambda x: -x[0]):
                     done = [x for x in self.st["trades"] if x["date"] == today.isoformat()]
-                    if risk_block(len(self.st["open"]), done + [{}] * len(self.st["open"]), self.rules):
-                        break
+                    no = paused or risk_block(len(self.st["open"]), done + [{}] * len(self.st["open"]), self.rules) \
+                        or guards.entry_block(sym, today, (t[-1]["t"] + BAR).time(), self.st["open"], self.st["watch"], self.rules)
+                    if no:
+                        why[sym] = ["every filter passed, but refused: " + no]
+                        continue
                     pos = open_position(sym, t, rv, self.st["equity"], self.rules, self.st["watch"][sym])
                     self.st["used"].append(sym)
                     if not pos:
@@ -399,10 +467,21 @@ class Engine:
                 day = [t for t in self.st["trades"] if t["date"] == today.isoformat()]
                 a = stats(self.st["trades"])
                 self.st["summary"] = True
+                skipped = {s: w for s, w in self.st.get("why", {}).items() if s not in self.st["used"]}
+                near = sorted(skipped.items(), key=lambda kv: len(kv[1]))[:6]
+                notes = "".join(f"\n  {s}: " + (w[0] if w[0].startswith("every") else "missed " + ", ".join(w)) for s, w in near)
+                week = ""
+                if today.weekday() == 4:
+                    mon = (today - timedelta(days=4)).isoformat()
+                    w = stats([t for t in self.st["trades"] if t["date"] >= mon])
+                    week = (f"\n\nWEEK: {w['n']} trades, {w['win']:.0%} wins, {w['total_r']:+.2f}R.\n"
+                            f"{guards.drift(a['avg_r'], a['n'], self.rules)}\n{guards.verdict(a, self.rules)}")
                 self.alert(f"PAPER BOT day: {len(day)} trades, {sum(t['r'] for t in day):+.2f}R",
                            "\n".join(f"{t['symbol']} {t['r']:+.2f}R (${t['pnl']:+.2f}, {t['exit']})" for t in day) +
                            f"\nAll time: {a['n']} trades, {a['win']:.0%} wins, {a['avg_r']:+.2f}R average. "
-                           f"Paper equity ${self.st['equity']:,.0f}.", urgent=False, email=bool(day))
+                           f"Paper equity ${self.st['equity']:,.0f}."
+                           + (f"\n\nNot bought ({len(skipped)}), closest first:{notes}" if near else "") + week,
+                           urgent=False, email=bool(day) or bool(week))
         finally:
             self.save()
         return n
