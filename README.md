@@ -40,5 +40,7 @@ trail, flat by 3:51pm ET. Every buy, partial, stop move and sell goes to the pho
 - The original stop (1% under the day's low) sits about 6.5% away. In 209 trades over two years, none
   reached the first profit target, so partials, breakeven and trailing never ran. Result: -0.05R a trade.
 - Every version tested over two years lost money on 1-hour bars.
-- The stop used here made +0.06R a trade over 24 trades in 40 days of 5-minute bars. That is far too few
-  to call an edge. This is a paper experiment.
+- Correction: the stop used here first looked like +0.06R a trade (24 trades, 40 days of 5-minute bars), but
+  that backtest ignored the bot's own daily limits. With them applied it is -0.11R over 16 trades.
+- The likely true range is -0.48R to +0.25R, so there is no evidence of an edge. This is a paper experiment.
+- The Fed-day and correlation checks changed no trades in that window. They are insurance, not profit.
