@@ -20,8 +20,16 @@ Not investment advice. Rule-based signals lose often; paper-trade them first.
 ## Paper bot: Trend Join Long
 
 `trend_join.py` trades a pretend $20,000 with the rules in `rules.json`: S&P 500 gaps of 3%+,
-new high of day on 2x volume, stop under the day's low, a third off at +0.75R, breakeven at +1R,
+new high of day on 2x volume, stop under the last three 5-minute lows, a third off at +0.75R, breakeven at +1R,
 trail, flat by 3:51pm ET. Every buy, partial, stop move and sell goes to the phone. No broker.
 
 - Change the strategy: edit `rules.json` only. Every change re-runs the backtest (Actions > backtest).
 - `backtest.py`: replays the last ~40 trading days with the same code the live bot runs.
+
+### What testing showed (Dec 31, 2026)
+
+- The original stop (1% under the day's low) sits about 6.5% away. In 209 trades over two years, none
+  reached the first profit target, so partials, breakeven and trailing never ran. Result: -0.05R a trade.
+- Every version tested over two years lost money on 1-hour bars.
+- The stop used here made +0.06R a trade over 24 trades in 40 days of 5-minute bars. That is far too few
+  to call an edge. This is a paper experiment.

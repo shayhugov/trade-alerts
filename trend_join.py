@@ -7,7 +7,8 @@ completed 5-minute bars only.
   ~9:36 ET  scan the S&P 500: gap >= 3%, prior close above its 200-day average
   10:05-15:30  buy a new high of day that is also above the pre-market high and
                yesterday's high, on >= 2x normal volume
-  exits     stop 1% under the day's low, sell 1/3 at +0.75R, stop to breakeven
+  exits     stop under the last three 5-minute lows (the guide's stop, 1% under the
+            day's low, is one setting away in rules.json), sell 1/3 at +0.75R, stop to breakeven
             at +1R, then trail under 5-minute swing lows, flat by 15:51
 
 Fills are pessimistic: 0.05% slippage each way, a stop gapped through fills at

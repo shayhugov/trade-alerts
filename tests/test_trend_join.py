@@ -59,7 +59,8 @@ def test_entry_needs_every_filter():
 
 def test_size_respects_both_caps():
     ctx, t, pm, h = _setup()
-    p = tj.open_position("X", t, 3, 20000)
+    guide = {**tj.RULES, "exit": {**tj.RULES["exit"], "initial_stop_rule": "lod_minus_1pct"}}
+    p = tj.open_position("X", t, 3, 20000, guide)
     assert p["shares"] * p["entry"] <= 2000 and p["shares"] * p["r"] <= 200
     assert p["stop"] == pytest.approx(103 * .99, abs=.01)
 
