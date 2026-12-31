@@ -26,6 +26,15 @@ trail, flat by 3:51pm ET. Every buy, partial, stop move and sell goes to the pho
 - Change the strategy: edit `rules.json` only. Every change re-runs the backtest (Actions > backtest).
 - `backtest.py`: replays the last ~40 trading days with the same code the live bot runs.
 
+### Safety checks (`guards.py`, settings under "guards" in `rules.json`)
+
+- **Stop from your phone:** tap "Stop paper bot" on any PAPER BUY alert, or send the word STOP to the ntfy topic.
+  It closes open paper trades and blocks new ones until RESUME.
+- **Pauses itself** at an 8R drawdown. **No new trades** 1:30-3:00pm ET on Fed decision days (update the dates yearly).
+- **At most 2 open trades that move together** (60-day correlation of 0.6 or more).
+- **Ignores bad prints**, keeps going if one ticker's feed fails, and tells you if it started late or went blind on a trade.
+- **Day report** lists what it did not buy and why. **Friday report** compares live results with the backtest.
+
 ### What testing showed (Dec 31, 2026)
 
 - The original stop (1% under the day's low) sits about 6.5% away. In 209 trades over two years, none

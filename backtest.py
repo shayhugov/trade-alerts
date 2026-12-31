@@ -8,6 +8,7 @@ import json
 from datetime import datetime, time as dtime
 from statistics import median
 
+import guards
 import trend_join as tj
 
 CHECKS = [dtime(h, 50) for h in range(10, 15)]      # hourly entry checks
@@ -70,8 +71,9 @@ def hourly(cands, rules, equity=20000):
     return trades
 
 
-def five_minute(cands, rules, equity=20000, odds=False):
-    trades = []
+def five_minute(cands, rules, equity=20000, odds=False, refused=None):
+    """Applies the same risk limits and guards as the live bot (except the drawdown pause)."""
+    trades, slip = [], rules["paper"]["slippage_pct_per_fill"] / 100
     for day, names in sorted(cands.items()):
         openp, used = {}, set()
         times = sorted({b["t"] for v in names.values() for b in v[1]})
@@ -81,7 +83,7 @@ def five_minute(cands, rules, equity=20000, odds=False):
                 tj.manage(p, cut, rules)
                 if p["left"] <= 0 or t == times[-1]:
                     if p["left"] > 0:
-                        tj._sell(p, p["left"], cut[-1]["c"], .0005)
+                        tj._sell(p, p["left"], cut[-1]["c"], slip)
                     trades.append({"date": str(day), "symbol": s, "r": tj.r_multiple(p), "pnl": p["pnl"],
                                    "stop_pct": p["r"] / p["entry"] * 100, "partial": p["partial"], "be": p["be"],
                                    "best": max((b["h"] for b in cut if b["t"] > datetime.fromisoformat(p["time"]) - tj.BAR), default=p["entry"]) - p["entry"],
@@ -96,8 +98,13 @@ def five_minute(cands, rules, equity=20000, odds=False):
                 if all(ok.values()):
                     found.append((rv, s, cut))
             for rv, s, cut in sorted(found, key=lambda q: -q[0]):
-                if len(openp) >= rules["risk"]["max_concurrent_positions"]:
-                    break
+                done = [x for x in trades if x["date"] == str(day)]
+                no = tj.risk_block(len(openp), done + [{}] * len(openp), rules) or guards.entry_block(
+                    s, day, (t + tj.BAR).time(), openp, {k: v[0] for k, v in names.items()}, rules)
+                if no:
+                    if refused is not None:
+                        refused[(str(day), s)] = no.split(" with ")[0]
+                    continue
                 used.add(s)
                 p = tj.open_position(s, cut, rv, equity, rules, names[s][0])
                 if p:
@@ -162,6 +169,25 @@ def main():
                 print(f"      replay said {sum(t['odds']['target'] for t in o) / len(o):.0%} reach target; "
                       f"actually {sum(t['partial'] for t in o) / len(o):.0%}")
     res["guide"] = res[(tj.RULES["exit"]["initial_stop_rule"], "5-minute")]
+    live = tj.RULES
+    print("\nSCORECARD: the rules the live bot runs")
+    refused = {}
+    tr = five_minute(cands, live, refused=refused)
+    a, luck = tj.stats(tr), guards.luck_check([t["r"] for t in tr])
+    if luck:
+        sd = (sum((t["r"] - a["avg_r"]) ** 2 for t in tr) / (len(tr) - 1)) ** .5
+        print(f"  average {a['avg_r']:+.3f}R, spread {sd:.2f}R, {a['n']} trades | likely true range {luck['lo']:+.2f} to {luck['hi']:+.2f}R | "
+              f"chance the edge is zero or worse {luck['p_not_positive']:.0%} | bad-luck drawdown {luck['dd95']:.1f}R")
+    cost = json.loads(json.dumps(live))
+    cost["paper"]["slippage_pct_per_fill"] *= 2
+    show("  with double slippage", five_minute(cands, cost), n)
+    loose = json.loads(json.dumps(live))
+    loose["guards"].update(fed_decision_days=[], correlation_limit=9)
+    show("  without the new guards", five_minute(cands, loose), n)
+    loose["risk"].update(max_new_trades_per_day=99, daily_loss_limit_R=99)
+    show("  old backtest (ignored day limits)", five_minute(cands, loose), n)
+    print("  refused:", {w: list(refused.values()).count(w) for w in sorted(set(refused.values()))} or "none")
+    print("  sample:", "too small to trust" if a["n"] < 100 else "usable", f"({a['n']} of 100 trades)\n")
     for t in res["guide"]:
         print(f"  {t['date']} {t['symbol']:6s} {t['r']:+.2f}R")
 
