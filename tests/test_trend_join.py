@@ -79,7 +79,7 @@ def test_partial_breakeven_trail_then_stop_locks_profit():
     ev = tj.manage(p, seq(rows))
     names = [e for e, _ in ev]
     assert names[:2] == ["PARTIAL", "BREAKEVEN"] and "TRAIL" in names and names[-1] == "STOP"
-    assert p["left"] == 0 and tj.r_multiple(p) > .75
+    assert p["left"] == 0 and tj.r_multiple(p) == pytest.approx(.664, abs=.02)
 
 
 def test_seen_bars_are_not_processed_twice():

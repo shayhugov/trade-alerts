@@ -3,7 +3,7 @@ name: backtest
 on:
   workflow_dispatch:
   push:
-    paths: ["rules.json", "trend_join.py", "backtest.py", "sp500.txt", ".github/workflows/backtest.yml"]
+    paths: ["rules.json", "trend_join.py", "backtest.py", "longtest.py", "sp500.txt", ".github/workflows/backtest.yml"]
 permissions:
   contents: read
 jobs:
@@ -18,3 +18,4 @@ jobs:
           cache: pip
       - run: pip install -r requirements.txt
       - run: python -u backtest.py
+      - run: python -u longtest.py
