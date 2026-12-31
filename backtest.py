@@ -4,7 +4,8 @@ Uses the same functions the live paper bot uses. Also replays an HOURLY version,
 which is what the Google Sheet bot can see. A backtest is not a promise; this
 window is short and uses today's S&P 500 members.
 """
-from datetime import time as dtime
+from datetime import datetime, time as dtime
+from statistics import median
 
 import trend_join as tj
 
@@ -80,7 +81,10 @@ def five_minute(cands, rules, equity=20000):
                 if p["left"] <= 0 or t == times[-1]:
                     if p["left"] > 0:
                         tj._sell(p, p["left"], cut[-1]["c"], .0005)
-                    trades.append({"date": str(day), "symbol": s, "r": tj.r_multiple(p), "pnl": p["pnl"]})
+                    trades.append({"date": str(day), "symbol": s, "r": tj.r_multiple(p), "pnl": p["pnl"],
+                                   "stop_pct": p["r"] / p["entry"] * 100, "partial": p["partial"], "be": p["be"],
+                                   "best": max((b["h"] for b in cut if b["t"] > datetime.fromisoformat(p["time"]) - tj.BAR), default=p["entry"]) - p["entry"],
+                                   "unit": p["r"], "hour": p["time"][11:16]})
                     del openp[s]
             found = []
             for s, (ctx, today, pm, hist) in names.items():
@@ -104,6 +108,11 @@ def show(name, trades, days):
     a = tj.stats(trades)
     print(f"{name:34s} trades {a['n']:4d} | per day {a['n'] / max(days, 1):.1f} | win {a['win']:.0%} | "
           f"avg {a['avg_r']:+.3f}R | total {a['total_r']:+.1f}R | PF {a['pf']:.2f} | maxDD {a['dd']:.1f}R | ${a['pnl']:+.0f}")
+    if trades and "unit" in trades[0]:
+        best = sorted(t["best"] / t["unit"] for t in trades)
+        print(f"      stop width median {median(t['stop_pct'] for t in trades):.1f}% | best run median {median(best):.2f}R, "
+              f"top 10% {best[int(len(best) * .9)]:.2f}R, max {best[-1]:.2f}R | reached 0.75R {sum(t['partial'] for t in trades)}, "
+              f"1R {sum(t['be'] for t in trades)} | full stop-outs {sum(t['r'] <= -.95 for t in trades)}")
     return a
 
 
