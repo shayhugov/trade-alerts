@@ -135,3 +135,26 @@ def test_dead_runner_position_closed_next_day(tmp_path):
                                seen=today[-1]["t"].isoformat())
     e.step(datetime(2027, 1, 6, 9, 40, tzinfo=ET))
     assert not e.st["open"] and len(e.st["trades"]) == 1
+
+
+def test_replay_adds_up_and_wide_target_is_out_of_reach():
+    ctx, today, pm, _ = _setup()
+    full = seq([(100, 100.2, 99.8, 100)] * 78, start=dtime(9, 30))
+    hist = [[{**b, "t": b["t"] - timedelta(days=k)} for b in full] for k in range(1, 15)]
+    near = tj.replay(pos(entry=106.0, stop0=105.0, r=1.0), today, hist)
+    far = tj.replay(pos(entry=106.0, stop0=80.0, r=26.0), today, hist)
+    assert near["target"] + near["stop"] + near["neither"] == pytest.approx(1)
+    assert far["target"] == 0
+    assert tj.replay(pos(), today, hist[:3]) is None
+
+
+def test_risk_checklist():
+    assert tj.risk_block(0, []) is None
+    assert tj.risk_block(5, []) and tj.risk_block(0, [{}] * 5) and tj.risk_block(0, [{"r": -1.0}, {"r": -1.1}])
+
+
+def test_atr_stop():
+    r = {**tj.RULES, "exit": {**tj.RULES["exit"], "initial_stop_rule": "atr_0.5"}}
+    ctx, t, _, _ = _setup()
+    p = tj.open_position("X", t, 3, 20000, r, ctx)
+    assert p["r"] == pytest.approx(.5 * ctx["atr14"], abs=.01)

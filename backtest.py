@@ -4,6 +4,7 @@ Uses the same functions the live paper bot uses. Also replays an HOURLY version,
 which is what the Google Sheet bot can see. A backtest is not a promise; this
 window is short and uses today's S&P 500 members.
 """
+import json
 from datetime import datetime, time as dtime
 from statistics import median
 
@@ -61,7 +62,7 @@ def hourly(cands, rules, equity=20000):
             for rv, s, b, hi, lo in sorted(found, key=lambda q: -q[0]):
                 if len(openp) >= 5:
                     break
-                p = tj.open_position(s, b, rv, equity, rules)
+                p = tj.open_position(s, b, rv, equity, rules, names[s][0])
                 used.add(s)
                 if p:
                     p.update(hi=hi, lo=lo)
@@ -69,7 +70,7 @@ def hourly(cands, rules, equity=20000):
     return trades
 
 
-def five_minute(cands, rules, equity=20000):
+def five_minute(cands, rules, equity=20000, odds=False):
     trades = []
     for day, names in sorted(cands.items()):
         openp, used = {}, set()
@@ -84,7 +85,7 @@ def five_minute(cands, rules, equity=20000):
                     trades.append({"date": str(day), "symbol": s, "r": tj.r_multiple(p), "pnl": p["pnl"],
                                    "stop_pct": p["r"] / p["entry"] * 100, "partial": p["partial"], "be": p["be"],
                                    "best": max((b["h"] for b in cut if b["t"] > datetime.fromisoformat(p["time"]) - tj.BAR), default=p["entry"]) - p["entry"],
-                                   "unit": p["r"], "hour": p["time"][11:16]})
+                                   "unit": p["r"], "odds": p.get("odds"), "hour": p["time"][11:16]})
                     del openp[s]
             found = []
             for s, (ctx, today, pm, hist) in names.items():
@@ -98,8 +99,10 @@ def five_minute(cands, rules, equity=20000):
                 if len(openp) >= rules["risk"]["max_concurrent_positions"]:
                     break
                 used.add(s)
-                p = tj.open_position(s, cut, rv, equity, rules)
+                p = tj.open_position(s, cut, rv, equity, rules, names[s][0])
                 if p:
+                    if odds:
+                        p["odds"] = tj.replay(p, cut, names[s][3], rules)
                     openp[s] = p
     return trades
 
@@ -143,20 +146,24 @@ def main():
             cands.setdefault(d, {})[s] = (c, today, pm, hist)
     print("days with a candidate:", len(cands), "| missing pre-market data:", nopm)
     n = len(window)
-    res = {"guide": five_minute(cands, tj.RULES)}
-    show("Guide rules, 5-minute", res["guide"], n)
     half = str(window[n // 2])
-    show("  first half", [t for t in res["guide"] if t["date"] < half], n // 2)
-    show("  second half", [t for t in res["guide"] if t["date"] >= half], n - n // 2)
-    res["hourly"] = hourly(cands, tj.RULES)
-    show("Hourly (Google Sheet) version", res["hourly"], n)
-    show("  first half", [t for t in res["hourly"] if t["date"] < half], n // 2)
-    show("  second half", [t for t in res["hourly"] if t["date"] >= half], n - n // 2)
+    res = {}
+    for rule in ("lod_minus_1pct", "swing", "atr_0.25", "atr_0.5"):
+        r = json.loads(json.dumps(tj.RULES))
+        r["exit"]["initial_stop_rule"] = rule
+        r["replay"]["runs"] = 2000
+        for label, fn in (("5-minute", lambda c, q: five_minute(c, q, odds=True)), ("hourly sheet", hourly)):
+            tr = res[(rule, label)] = fn(cands, r)
+            show(f"stop {rule}, {label}", tr, n)
+            show("  first half", [t for t in tr if t["date"] < half], n // 2)
+            show("  second half", [t for t in tr if t["date"] >= half], n - n // 2)
+            o = [t for t in tr if t.get("odds")]
+            if o:
+                print(f"      replay said {sum(t['odds']['target'] for t in o) / len(o):.0%} reach target; "
+                      f"actually {sum(t['partial'] for t in o) / len(o):.0%}")
+    res["guide"] = res[(tj.RULES["exit"]["initial_stop_rule"], "5-minute")]
     for t in res["guide"]:
         print(f"  {t['date']} {t['symbol']:6s} {t['r']:+.2f}R")
-    print("HOURLY TRADES")
-    for t in res["hourly"]:
-        print(f"  {t['date']} {t['symbol']:6s} {t['r']:+.2f}R {t['exit']}")
 
 
 if __name__ == "__main__":

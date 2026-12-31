@@ -17,6 +17,7 @@ wins.
 import csv
 import json
 import math
+import random
 from datetime import datetime, timedelta, time as dtime
 from pathlib import Path
 
@@ -42,7 +43,8 @@ def daily_context(daily, today):
     if len(past) < 200 or not now:
         return None
     prev = past[-1]
-    return {"prior_high": prev["h"], "prior_close": prev["c"], "open": now[0]["o"],
+    tr = [max(b["h"], a["c"]) - min(b["l"], a["c"]) for a, b in zip(past[-15:-1], past[-14:])]
+    return {"atr14": sum(tr) / 14, "prior_high": prev["h"], "prior_close": prev["c"], "open": now[0]["o"],
             "sma200": sum(b["c"] for b in past[-200:]) / 200,
             "gap_pct": (now[0]["o"] / prev["c"] - 1) * 100}
 
@@ -94,10 +96,20 @@ def entry_checks(ctx, today, pm, hist, rules=RULES):
     }, rv
 
 
-def open_position(sym, today, rv, equity, rules=RULES):
+def initial_stop(entry, today, ctx, rules=RULES):
+    """lod_minus_1pct (the guide) | atr_<x> (entry minus x daily ATRs) | swing (last 3 bars' low)."""
+    rule = rules["exit"]["initial_stop_rule"]
+    if rule == "lod_minus_1pct":
+        return min(b["l"] for b in today) * 0.99
+    if rule == "swing":
+        return min(b["l"] for b in today[-3:]) * 0.999
+    return entry - float(rule.removeprefix("atr_")) * ctx["atr14"]
+
+
+def open_position(sym, today, rv, equity, rules=RULES, ctx=None):
     slip = rules["paper"]["slippage_pct_per_fill"] / 100
     entry = today[-1]["c"] * (1 + slip)
-    stop = min(b["l"] for b in today) * 0.99            # lod_minus_1pct
+    stop = initial_stop(entry, today, ctx, rules)
     r = entry - stop
     k = rules["risk"]
     shares = math.floor(min(equity * k["max_risk_per_trade_pct"] / 100 / r,
@@ -107,6 +119,55 @@ def open_position(sym, today, rv, equity, rules=RULES):
     return {"symbol": sym, "entry": round(entry, 4), "stop0": round(stop, 4), "stop": round(stop, 4),
             "r": round(r, 4), "shares": shares, "left": shares, "pnl": 0.0, "partial": False, "be": False,
             "rvol": round(rv, 1), "time": (today[-1]["t"] + BAR).isoformat(), "seen": today[-1]["t"].isoformat()}
+
+
+def replay(pos, today, hist, rules=RULES, seed=7):
+    """Replay the rest of the day many times from this entry.
+
+    Each step borrows a random past day's bar from the same time of day, scaled to
+    how much this stock is moving today. It measures whether the target is within
+    reach. It knows nothing about direction, so it is NOT a prediction.
+    """
+    runs = rules["replay"]["runs"]
+    last = today[-1]["t"].time()
+    slots = {}
+    for day in hist:
+        for a, b in zip(day, day[1:]):
+            if a["c"] > 0:
+                slots.setdefault(b["t"].time(), []).append((b["h"] / a["c"], b["l"] / a["c"], b["c"] / a["c"]))
+    steps = [v for t, v in sorted(slots.items()) if t > last and t < hm(rules["time_filter"]["force_close_et"])]
+    if not steps or len(hist) < 5:
+        return None
+    rng = lambda b: (b["h"] - b["l"]) / b["c"]
+    base = [rng(b) for d in hist for b in d if b["t"].time() <= last]
+    k = (sum(map(rng, today)) / len(today)) / max(sum(base) / len(base), 1e-9)
+    k = min(max(k, 0.5), 4.0)
+    tgt = pos["entry"] + rules["exit"]["partial_profit_trigger_R"] * pos["r"]
+    rnd, hit, stop = random.Random(seed), 0, 0
+    for _ in range(runs):
+        px = pos["entry"]
+        for v in steps:
+            h, l, c = v[int(rnd.random() * len(v))]
+            if px * (1 + (l - 1) * k) <= pos["stop0"]:
+                stop += 1
+                break
+            if px * (1 + (h - 1) * k) >= tgt:
+                hit += 1
+                break
+            px *= 1 + (c - 1) * k
+    return {"target": hit / runs, "stop": stop / runs, "neither": 1 - (hit + stop) / runs}
+
+
+def risk_block(open_count, trades_today, rules=RULES):
+    """Reason no new trade is allowed, or None. trades_today: closed+open today."""
+    k = rules["risk"]
+    if open_count >= k["max_concurrent_positions"]:
+        return "max open positions"
+    if len(trades_today) >= k["max_new_trades_per_day"]:
+        return "max trades today"
+    if sum(t.get("r", 0) for t in trades_today) <= -k["daily_loss_limit_R"]:
+        return "daily loss limit"
+    return None
 
 
 def _sell(pos, qty, price, slip):
@@ -315,19 +376,24 @@ class Engine:
                     if all(checks.values()):
                         found.append((rv, sym, t))
                 for rv, sym, t in sorted(found, key=lambda x: -x[0]):
-                    if len(self.st["open"]) >= self.rules["risk"]["max_concurrent_positions"]:
+                    done = [x for x in self.st["trades"] if x["date"] == today.isoformat()]
+                    if risk_block(len(self.st["open"]), done + [{}] * len(self.st["open"]), self.rules):
                         break
-                    pos = open_position(sym, t, rv, self.st["equity"], self.rules)
+                    pos = open_position(sym, t, rv, self.st["equity"], self.rules, self.st["watch"][sym])
                     self.st["used"].append(sym)
                     if not pos:
                         continue
+                    odds = replay(pos, t, split_session(bars(sym), today, lookback)[2], self.rules)
+                    pos["odds"] = odds
                     self.st["open"][sym] = pos
                     n += 1
+                    line = (f"Replayed {self.rules['replay']['runs']:,}x: {odds['target']:.0%} reach the first target, "
+                            f"{odds['stop']:.0%} stop out, {odds['neither']:.0%} neither by the close.\n") if odds else ""
                     self.alert(f"PAPER BUY {sym} ~${pos['entry']:.2f}",
                                f"{pos['shares']} shares | stop ${pos['stop']:.2f} ({pos['r'] / pos['entry']:.1%} away) | "
                                f"sell 1/3 at ${pos['entry'] + .75 * pos['r']:.2f}, breakeven at ${pos['entry'] + pos['r']:.2f}\n"
                                f"Risk ${pos['r'] * pos['shares']:.0f}. Gap +{self.st['watch'][sym]['gap_pct']:.1f}%, {rv:.1f}x volume, new high of day.\n"
-                               "Paper trade by the bot. Not advice.")
+                               + line + "Paper trade by the bot. Not advice.")
             if now.time() >= SUMMARY_FROM and self.st["watch"] is not None and not self.st["summary"]:
                 day = [t for t in self.st["trades"] if t["date"] == today.isoformat()]
                 a = stats(self.st["trades"])

@@ -23,12 +23,11 @@ def variant(**paths):
 HOLD = {"exit__partial_profit_trigger_R": 99, "exit__breakeven_trigger_R": 99}
 VARIANTS = {
     "A guide as written": variant(),
-    "B hold to close (no partial/BE)": variant(**HOLD),
-    "C guide, entries before noon": variant(time_filter__latest_entry_et="12:00"),
-    "D hold to close, before noon": variant(time_filter__latest_entry_et="12:00", **HOLD),
-    "E guide, 3x volume": variant(intraday_filters__I3_rvol_min=3.0),
-    "F guide, 5% gap": variant(daily_filters__D3_min_gap_pct_from_prior_close=5.0),
-    "G hold to close, 3x volume": variant(intraday_filters__I3_rvol_min=3.0, **HOLD),
+    "H stop 0.25 daily ATR": variant(exit__initial_stop_rule="atr_0.25"),
+    "I stop 0.5 daily ATR": variant(exit__initial_stop_rule="atr_0.5"),
+    "J stop 0.5 ATR, hold to close": variant(exit__initial_stop_rule="atr_0.5", **HOLD),
+    "K stop 0.5 ATR, before noon": variant(exit__initial_stop_rule="atr_0.5", time_filter__latest_entry_et="12:00"),
+    "L stop 0.5 ATR, 5% gap": variant(exit__initial_stop_rule="atr_0.5", daily_filters__D3_min_gap_pct_from_prior_close=5.0),
 }
 
 
